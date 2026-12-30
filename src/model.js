@@ -1,128 +1,34 @@
 import * as THREE from 'three';
-import { MeshBVH } from 'three-mesh-bvh';
-
-export const KIND_LABEL = {
-  box: '盒体',
-  cylinder: '圆柱',
-  sphere: '球体',
-  cone: '圆锥',
-  clearance: '插头空间',
-  imported: '导入模型',
-  board: 'PCB 板',
-  component: '元件',
-  assembly: '整体',
-  category: '分类',
-};
-
-export const GROUP_KINDS = new Set(['assembly', 'category']);
-
-export function isGroup(p) {
-  return GROUP_KINDS.has(p.kind);
-}
+import { LABELS as KIND_LABEL, PRESETS, validParams } from './catalog.js';
+import { isGroup, localMatrix } from './transforms.js';
+export { isGroup, localMatrix, GROUP_KINDS } from './transforms.js';
+export { KIND_LABEL };
+export { defaultParams } from './catalog.js';
+export { makeGeometry, geometryKey } from './geometry.js';
+export { runInterferenceCheck } from './collision.js';
 
 export function uid() {
   return 'p-' + Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-3);
 }
 
-export function defaultParams(kind) {
-  switch (kind) {
-    case 'box':
-      return { w: 10, h: 10, d: 10 };
-    case 'cylinder':
-      return { r: 5, h: 10 };
-    case 'sphere':
-      return { r: 5 };
-    case 'cone':
-      return { r: 5, h: 10 };
-    case 'clearance':
-      return { w: 12, h: 7, d: 30 };
-    case 'board':
-      return { outline: [], thickness: 1.6 };
-    case 'component':
-      return { w: 1.6, h: 0.6, d: 0.8 };
-    default:
-      return {};
-  }
-}
-
-export function makeGeometry(part) {
-  const p = part.params || {};
-  switch (part.kind) {
-    case 'box':
-    case 'component':
-    case 'clearance':
-      return new THREE.BoxGeometry(Math.max(0.01, p.w), Math.max(0.01, p.h), Math.max(0.01, p.d));
-    case 'cylinder':
-      return new THREE.CylinderGeometry(Math.max(0.01, p.r), Math.max(0.01, p.r), Math.max(0.01, p.h), 40);
-    case 'cone':
-      return new THREE.ConeGeometry(Math.max(0.01, p.r), Math.max(0.01, p.h), 40);
-    case 'sphere':
-      return new THREE.SphereGeometry(Math.max(0.01, p.r), 40, 24);
-    case 'board': {
-      const pts = p.outline || [];
-      const thickness = Math.max(0.1, p.thickness || 1.6);
-      if (pts.length < 3) return new THREE.BoxGeometry(20, thickness, 20);
-      const shape = new THREE.Shape();
-      shape.moveTo(pts[0][0], pts[0][1]);
-      for (let i = 1; i < pts.length; i++) shape.lineTo(pts[i][0], pts[i][1]);
-      shape.closePath();
-      const g = new THREE.ExtrudeGeometry(shape, { depth: thickness, bevelEnabled: false });
-      g.rotateX(-Math.PI / 2);
-      g.translate(0, -thickness, 0);
-      return g;
-    }
-    case 'imported': {
-      const g = new THREE.BufferGeometry();
-      const pos = p.positions || [];
-      const nor = p.normals || [];
-      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-      if (nor.length === pos.length) {
-        g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
-      } else {
-        g.computeVertexNormals();
-      }
-      return g;
-    }
-    default:
-      return new THREE.BoxGeometry(1, 1, 1);
-  }
-}
-
-export function geometryKey(part) {
-  if (part.kind === 'imported') {
-    return 'imported:' + (part.params.positions?.length || 0);
-  }
-  if (part.kind === 'board') {
-    return 'board:' + (part.params.outline?.length || 0) + ':' + part.params.thickness;
-  }
-  return part.kind + ':' + JSON.stringify(part.params);
-}
-
-export function localMatrix(part) {
-  const pos = new THREE.Vector3(...part.position);
-  const quat = new THREE.Quaternion().setFromEuler(new THREE.Euler(...part.rotation, 'XYZ'));
-  const scl = new THREE.Vector3(...part.scale);
-  return new THREE.Matrix4().compose(pos, quat, scl);
-}
-
 export function makePart(kind, opts = {}) {
-  const params = defaultParams(kind);
-  let y = 0.5;
-  if (kind === 'box' || kind === 'clearance' || kind === 'component') y = params.h / 2;
-  if (kind === 'cylinder' || kind === 'cone') y = params.h / 2;
-  if (kind === 'sphere') y = params.r;
-  if (kind === 'board') y = 0;
+  const preset = PRESETS[kind];
+  if (preset) kind = 'clearance';
+  const params = validParams(kind, { ...preset?.[1], ...opts.params });
+  let y = (params.h || 0) / 2;
+  if (kind === 'sphere' || kind === 'icosphere') y = params.r;
+  if (kind === 'capsule') y = params.r + params.length / 2;
+  if (kind === 'torus') y = params.tube;
   return {
     id: uid(),
-    name: opts.name || KIND_LABEL[kind] + ' ' + Math.floor(Math.random() * 90 + 10),
-    kind,
-    params: { ...params, ...(opts.params || {}) },
+    name: opts.name || (preset ? preset[0] + ' 插头空间' : KIND_LABEL[kind]),
+    kind, params,
     position: opts.position || [0, y, 0],
     rotation: opts.rotation || [0, 0, 0],
     scale: opts.scale || [1, 1, 1],
-    visible: true,
+    visible: opts.visible !== false,
     parentId: opts.parentId ?? null,
-    ...(kind === 'assembly' ? { split: false } : {}),
+    ...(opts.modifiers && { modifiers: opts.modifiers }),
   };
 }
 
@@ -146,113 +52,18 @@ export function clonePart(part) {
     ...part,
     id: uid(),
     name: part.name + ' 副本',
-    params: JSON.parse(JSON.stringify(part.params)),
+    params: { ...part.params },
     position: [part.position[0] + 8, part.position[1], part.position[2] + 8],
     rotation: [...part.rotation],
     scale: [...part.scale],
   };
 }
 
-// ======================= interference check =======================
-
-function buildWorldMatrices(parts) {
-  const byId = new Map(parts.map((p) => [p.id, p]));
-  const cache = new Map();
-  const visiting = new Set();
-  const world = (p) => {
-    if (cache.has(p.id)) return cache.get(p.id);
-    if (visiting.has(p.id)) return localMatrix(p); // 防止循环引用
-    visiting.add(p.id);
-    let m = localMatrix(p);
-    if (p.parentId && byId.has(p.parentId)) {
-      m = world(byId.get(p.parentId)).clone().multiply(m);
-    }
-    visiting.delete(p.id);
-    cache.set(p.id, m);
-    return m;
-  };
-  return { byId, world };
-}
-
-function prepPart(part, worldMatrix) {
-  const geometry = makeGeometry(part);
-  geometry.computeBoundingBox();
-  const bvh = new MeshBVH(geometry);
-  const matrix = worldMatrix;
-  const inv = matrix.clone().invert();
-  const box = geometry.boundingBox.clone().applyMatrix4(matrix);
-  const center = geometry.boundingBox.getCenter(new THREE.Vector3()).applyMatrix4(matrix);
-  return { geometry, bvh, matrix, inv, box, center };
-}
-
-function pointInside(rec, worldPoint) {
-  const p = worldPoint.clone().applyMatrix4(rec.inv);
-  const dir = new THREE.Vector3(0.577, 0.577, 0.577).normalize();
-  const hits = rec.bvh.raycast(new THREE.Ray(p, dir), THREE.DoubleSide);
-  return hits.length % 2 === 1;
-}
-
-function intersects(A, B) {
-  if (!A.box.intersectsBox(B.box)) return false;
-  const rel = new THREE.Matrix4().multiplyMatrices(A.inv, B.matrix);
-  try {
-    if (A.bvh.intersectsGeometry(B.geometry, rel)) return true;
-    return pointInside(A, B.center) || pointInside(B, A.center);
-  } catch (err) {
-    console.warn('BVH intersect failed, fallback to AABB', err);
-    return true;
-  }
-}
-
-export function runInterferenceCheck(parts) {
-  const { world } = buildWorldMatrices(parts);
-  const leaves = parts.filter((p) => !isGroup(p));
-  const solids = leaves.filter((p) => p.kind !== 'clearance' && p.visible !== false);
-  const clearances = leaves.filter((p) => p.kind === 'clearance' && p.visible !== false);
-  const cache = new Map();
-  const get = (p) => {
-    let r = cache.get(p.id);
-    if (!r) {
-      r = prepPart(p, world(p));
-      cache.set(p.id, r);
-    }
-    return r;
-  };
-  const collisionMap = new Map(); // id -> Set(otherId)
-  const addPair = (a, b) => {
-    if (!collisionMap.has(a)) collisionMap.set(a, new Set());
-    if (!collisionMap.has(b)) collisionMap.set(b, new Set());
-    collisionMap.get(a).add(b);
-    collisionMap.get(b).add(a);
-  };
-  const solidPairs = [];
-  for (let i = 0; i < solids.length; i++) {
-    for (let j = i + 1; j < solids.length; j++) {
-      const a = solids[i];
-      const b = solids[j];
-      if (intersects(get(a), get(b))) {
-        addPair(a.id, b.id);
-        solidPairs.push([a.id, b.id]);
-      }
-    }
-  }
-  const clearanceHits = [];
-  for (const c of clearances) {
-    for (const s of solids) {
-      if (intersects(get(c), get(s))) {
-        clearanceHits.push({ clearanceId: c.id, partId: s.id });
-        addPair(s.id, c.id);
-      }
-    }
-  }
-  const collidingIds = [...collisionMap.keys()];
-  return { collidingIds, solidPairs, clearanceHits, collisionMap };
-}
 
 // ======================= split / merge =======================
 
 export function categoryOf(part) {
-  if (part.kind === 'component' || part.kind === 'board') {
+  if (part.kind === 'component') {
     const des = (part.params?.designator || part.name || '').trim();
     const m = des.match(/^[A-Za-z]+/);
     const prefix = (m ? m[0] : '').toUpperCase();
@@ -276,20 +87,6 @@ const CATEGORY_ORDER = [
   '底板', '芯片 (IC)', '电阻', '电容', '电感', 'LED',
   '接插件 / 开关', '二极管 / 三极管', '晶振 / 其他', '模型零件', '插头空间', '其他',
 ];
-
-function flattenLeaves(parts, rootId) {
-  const byId = new Map(parts.map((p) => [p.id, p]));
-  const out = [];
-  const walk = (id) => {
-    for (const p of parts) {
-      if (p.parentId !== id) continue;
-      if (isGroup(p)) walk(p.id);
-      else out.push(p);
-    }
-  };
-  walk(rootId);
-  return out;
-}
 
 /** Split an assembly into category groups (leaves stay in place). */
 export function splitAssembly(parts, rootId) {
