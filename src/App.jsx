@@ -10,11 +10,11 @@ import {
   FAMILIES, LABELS, PRESETS, SHAPES, fieldsFor, validParams,
 } from './catalog.js';
 import {
-  KIND_LABEL, clonePart, descendantIds, isGroup, makePart, makeGroup,
+  KIND_LABEL, clonePart, descendantIds, isGroup, makePart, makeGroup, makeGeometry,
   mergeAssembly, runInterferenceCheck, splitAssembly,
 } from './model.js';
 import { newDocument, parseProject, serializeProject, startHistory, historyReducer } from './project.js';
-import { placePart, arrayCopies, applyMesh, surfacePose } from './placement.js';
+import { placePart, arrayCopies, applyMesh, surfacePose, uniqueName } from './placement.js';
 import { usbExample } from './example.js';
 import { importModel } from './importModel.js';
 
@@ -107,7 +107,7 @@ export default function App() {
     const source = byId.get(id);
     if (!source || isGroup(source)) return;
     const copy = clonePart(source);
-    copy.name = source.name + ' 副本';
+    copy.name = uniqueName(parts, copy.name);
     setParts((prev) => [...prev, copy]);
     select([copy.id]);
     setStatus('已复制：' + copy.name);
@@ -294,23 +294,23 @@ function PropertyPanel({ node, updatePart, duplicate, deleteNode, applyModifier 
   const fields = fieldsFor(node);
   const p = node.params || {};
   const m = node.modifiers || {};
-  const canModify = !isGroup(node) && node.kind !== 'board' && node.kind !== 'component' && node.kind !== 'clearance' && node.kind !== 'imported';
-  const setParams = (key, value) => updatePart(node.id, { params: validParams(node.kind, { ...p, [key]: value }) });
+  const canModify = !isGroup(node) && node.kind !== 'board' && node.kind !== 'component' && node.kind !== 'clearance';
+  const setParams = (key, value) => updatePart(node.id, { params: validParams(node.kind, { ...p, [key]: value }) }, 'params-' + node.id + '-' + key);
   return <div className="properties">
-    <input className="name-input" value={node.name} onChange={(e) => updatePart(node.id, { name: e.target.value })} />
+    <input className="name-input" value={node.name} onChange={(e) => updatePart(node.id, { name: e.target.value }, 'name-' + node.id)} />
     <div className="type-line"><Icon kind={node.kind} /> {KIND_LABEL[node.kind] || node.kind}</div>
     {fields.length > 0 && <><h4>几何尺寸 · mm</h4>{fields.map(({ key, label, integer }) => <div className="prop-row" key={key}><label>{label}</label><NumInput value={p[key]} step={integer ? 1 : 0.1} onChange={(v) => setParams(key, v)} /></div>)}</>}
-    {canModify && <><h4>网格修改</h4>
-      <div className="prop-row"><label>细分级别</label><select value={m.level || 0} onChange={(e) => updatePart(node.id, { modifiers: { ...m, level: Number(e.target.value) } })}>{[0,1,2,3,4].map((x) => <option key={x} value={x}>{x} · {x ? '四倍面数' : '原始'}</option>)}</select></div>
-      <label className="check-line"><input type="checkbox" checked={m.smooth === true} onChange={(e) => updatePart(node.id, { modifiers: { ...m, smooth: e.target.checked } })} /> 平滑曲面（Loop）</label>
-      <div className="prop-row"><label>倒角半径</label><NumInput value={m.bevel || 0} step={0.1} onChange={(v) => updatePart(node.id, { modifiers: { ...m, bevel: v } })} /></div>
-      <div className="prop-row"><label>倒角分段</label><NumInput value={m.segments || 3} step={1} onChange={(v) => updatePart(node.id, { modifiers: { ...m, segments: v } })} /></div>
+    {canModify && <><h4>网格修改 · {makeGeometry(node).userData.faces.toLocaleString()} 面</h4>
+      <div className="prop-row"><label>细分级别</label><select value={m.level || 0} onChange={(e) => updatePart(node.id, { modifiers: { ...m, level: Number(e.target.value) } }, 'modifier-level-' + node.id)}>{[0,1,2,3,4].map((x) => <option key={x} value={x} disabled={x > makeGeometry(node).userData.maxLevel}>{x} · {x ? '四倍面数' : '原始'}</option>)}</select></div>
+      <label className="check-line"><input type="checkbox" checked={m.smooth === true} onChange={(e) => updatePart(node.id, { modifiers: { ...m, smooth: e.target.checked } }, 'modifier-smooth-' + node.id)} /> 平滑曲面（Loop）</label>
+      <div className="prop-row"><label>倒角半径</label><NumInput value={m.bevel || 0} step={0.1} onChange={(v) => updatePart(node.id, { modifiers: { ...m, bevel: v } }, 'modifier-bevel-' + node.id)} /></div>
+      <div className="prop-row"><label>倒角分段</label><NumInput value={m.segments || 3} step={1} onChange={(v) => updatePart(node.id, { modifiers: { ...m, segments: v } }, 'modifier-segments-' + node.id)} /></div>
       <button className="wide-action" onClick={() => applyModifier(node.kind)}>应用为网格</button>
     </>}
     {node.kind === 'clearance' && <div className="tip">侧向余量和拔出行程会扩大检查空间。行程沿插头本地 Z 轴。</div>}
-    <h4>位置 · mm</h4>{['X','Y','Z'].map((axis, i) => <div className="prop-row" key={'p'+axis}><label>{axis}</label><NumInput value={node.position[i]} onChange={(v) => { const a = [...node.position]; a[i] = v; updatePart(node.id, { position: a }); }} /></div>)}
-    <h4>旋转 · 度</h4>{['X','Y','Z'].map((axis, i) => <div className="prop-row" key={'r'+axis}><label>{axis}</label><NumInput value={node.rotation[i] * 180 / Math.PI} step={5} onChange={(v) => { const a = [...node.rotation]; a[i] = v * Math.PI / 180; updatePart(node.id, { rotation: a }); }} /></div>)}
-    <h4>缩放</h4>{['X','Y','Z'].map((axis, i) => <div className="prop-row" key={'s'+axis}><label>{axis}</label><NumInput value={node.scale[i]} step={0.05} onChange={(v) => { const a = [...node.scale]; a[i] = v || 0.01; updatePart(node.id, { scale: a }); }} /></div>)}
+    <h4>位置 · mm</h4>{['X','Y','Z'].map((axis, i) => <div className="prop-row" key={'p'+axis}><label>{axis}</label><NumInput value={node.position[i]} onChange={(v) => { const a = [...node.position]; a[i] = v; updatePart(node.id, { position: a }, 'position-' + node.id + '-' + i); }} /></div>)}
+    <h4>旋转 · 度</h4>{['X','Y','Z'].map((axis, i) => <div className="prop-row" key={'r'+axis}><label>{axis}</label><NumInput value={node.rotation[i] * 180 / Math.PI} step={5} onChange={(v) => { const a = [...node.rotation]; a[i] = v * Math.PI / 180; updatePart(node.id, { rotation: a }, 'rotation-' + node.id + '-' + i); }} /></div>)}
+    <h4>缩放</h4>{['X','Y','Z'].map((axis, i) => <div className="prop-row" key={'s'+axis}><label>{axis}</label><NumInput value={node.scale[i]} step={0.05} onChange={(v) => { const a = [...node.scale]; a[i] = v || 0.01; updatePart(node.id, { scale: a }, 'scale-' + node.id + '-' + i); }} /></div>)}
     <div className="action-row"><button onClick={() => duplicate(node.id)}><PackagePlus size={14} />复制</button><button className="danger" onClick={() => deleteNode(node.id)}><Trash2 size={14} />删除</button></div>
   </div>;
 }
