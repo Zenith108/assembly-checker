@@ -42,7 +42,7 @@ export const LABELS = {
 const fields = {
   w: '宽 X', h: '高 Y', d: '深 Z', r: '半径', sides: '分段', inner: '内半径',
   length: '直段长', detail: '精度', tube: '管半径', thickness: '板厚',
-  holeW: '孔宽 X', holeH: '孔高 Y', corner: '孔圆角',
+  holeW: '孔宽 X', holeH: '孔高 Y', corner: '孔圆角', margin: '侧向余量', travel: '拔出行程',
 };
 
 export function defaultParams(kind) {

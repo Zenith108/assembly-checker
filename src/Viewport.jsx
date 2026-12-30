@@ -13,6 +13,9 @@ export default function Viewport({
   onMultiTransform,
   collidingIds,
   fitToken,
+  wireframe = false,
+  placingKind = null,
+  onPlace,
 }) {
   const containerRef = useRef(null);
   const sceneRef = useRef(null);
@@ -22,7 +25,7 @@ export default function Viewport({
   const lastFitRef = useRef(0);
   const interactiveRef = useRef({});
   // keep latest props for event handlers
-  interactiveRef.current = { parts, selectedIds, onSelectionChange, onTransform, onMultiTransform };
+  interactiveRef.current = { parts, selectedIds, onSelectionChange, onTransform, onMultiTransform, placingKind, onPlace };
   const partsRef = useRef(parts);
   partsRef.current = parts;
 
@@ -278,6 +281,27 @@ export default function Viewport({
       dragStart = null;
       marquee.style.display = 'none';
       if (!dragMoved) {
+        const placing = interactiveRef.current.placingKind;
+        if (placing && !start.shift) {
+          const rect = renderer.domElement.getBoundingClientRect();
+          pointer.set(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+          raycaster.setFromCamera(pointer, camera);
+          const candidates = leafObjects().filter((o) => {
+            for (let cur = o; cur; cur = cur.parent) if (!cur.visible) return false;
+            return true;
+          });
+          const hit = raycaster.intersectObjects(candidates, false)[0];
+          let point, normal;
+          if (hit) {
+            point = hit.point;
+            normal = hit.face.normal.clone().applyMatrix3(new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld)).normalize();
+          } else {
+            point = raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), new THREE.Vector3());
+            normal = new THREE.Vector3(0, 1, 0);
+          }
+          if (point) interactiveRef.current.onPlace?.(placing, point, normal);
+          return;
+        }
         pointSelect(e, start.shift);
         return;
       }
@@ -443,11 +467,13 @@ export default function Viewport({
           obj.userData.gkey = gkey;
         }
         const mat = obj.material;
+        mat.wireframe = wireframe;
         if (part.kind === 'clearance') {
           mat.color.set(0x4fd1c5);
           mat.transparent = true;
           mat.opacity = 0.26;
           mat.depthWrite = false;
+          mat.wireframe = false;
           mat.emissive.set(0x0e3b38);
           mat.roughness = 0.3;
           mat.metalness = 0.0;
@@ -534,7 +560,7 @@ export default function Viewport({
       proxy.visible = false;
     }
     transform.setMode(transformMode || 'translate');
-  }, [parts, selectedIds, transformMode, collidingIds]);
+  }, [parts, selectedIds, transformMode, collidingIds, wireframe]);
 
   // ---- fit view
   useEffect(() => {

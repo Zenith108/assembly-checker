@@ -1,816 +1,316 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { STLLoader } from 'three/addons/loaders/STLLoader.js';
-import * as THREE from 'three';
-import Viewport from './Viewport.jsx';
-import occtimportjs from 'occt-import-js';
-import { importEpro2 } from './epro2.js';
+import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import {
-  makePart,
-  makeGroup,
-  clonePart,
-  runInterferenceCheck,
-  demoParts,
-  KIND_LABEL,
-  isGroup,
-  splitAssembly,
-  mergeAssembly,
-  descendantIds,
+  Box, Circle, Cone, Cylinder, Download, Eye, EyeOff, FileBox, Grid3X3,
+  Layers3, Maximize2, Minus, Move3D, PackagePlus, PanelTop, Redo2, Rotate3D,
+  Search, Settings2, SlidersHorizontal, Sparkles, Square, Trash2, Undo2,
+  Upload, Wrench, X,
+} from 'lucide-react';
+import Viewport from './Viewport.jsx';
+import {
+  FAMILIES, LABELS, PRESETS, SHAPES, fieldsFor, validParams,
+} from './catalog.js';
+import {
+  KIND_LABEL, clonePart, descendantIds, isGroup, makePart, makeGroup,
+  mergeAssembly, runInterferenceCheck, splitAssembly,
 } from './model.js';
+import { newDocument, parseProject, serializeProject, startHistory, historyReducer } from './project.js';
+import { placePart, arrayCopies, applyMesh, surfacePose } from './placement.js';
+import { usbExample } from './example.js';
+import { importModel } from './importModel.js';
 
-const EMPTY_ARR = [];
-
-const PARAM_FIELDS = {
-  box: [
-    ['w', '宽 X'],
-    ['h', '高 Y'],
-    ['d', '深 Z'],
-  ],
-  component: [
-    ['w', '长 X'],
-    ['h', '高 Y'],
-    ['d', '宽 Z'],
-  ],
-  clearance: [
-    ['w', '宽 X'],
-    ['h', '高 Y'],
-    ['d', '深 Z'],
-  ],
-  cylinder: [
-    ['r', '半径'],
-    ['h', '高'],
-  ],
-  sphere: [['r', '半径']],
-  cone: [
-    ['r', '半径'],
-    ['h', '高'],
-  ],
+const EMPTY = [];
+const iconFor = {
+  box: Box, plane: Square, cylinder: Cylinder, sphere: Circle, icosphere: Circle,
+  cone: Cone, torus: Circle, prism: Cylinder, capsule: Circle, rounded: Box,
+  tube: Circle, washer: Circle, nut: Circle, post: Cylinder, panel: PanelTop,
+  clearance: Move3D, imported: FileBox, board: Layers3, component: PackagePlus,
 };
-
-let occtPromise = null;
-function getOcct() {
-  if (!occtPromise) {
-    occtPromise = occtimportjs({
-      locateFile: (p) =>
-        p.endsWith('.wasm') ? `${import.meta.env.BASE_URL}occt-import-js.wasm` : p,
-    });
-  }
-  return occtPromise;
+function Icon({ kind, size = 15 }) {
+  const C = iconFor[kind] || Wrench;
+  return <C size={size} strokeWidth={1.7} />;
 }
-
-function makeImportedPartFromMesh(mesh, fallbackName) {
-  const posAttr = mesh.attributes?.position;
-  if (!posAttr) return null;
-  let positions;
-  let normals;
-  const indexAttr = mesh.index;
-  if (indexAttr && indexAttr.array) {
-    const pi = posAttr.array;
-    const ni = mesh.attributes.normal?.array;
-    const idx = indexAttr.array;
-    positions = new Array(idx.length * 3);
-    normals = ni ? new Array(idx.length * 3) : null;
-    for (let i = 0; i < idx.length; i++) {
-      const vi = idx[i];
-      positions[i * 3] = pi[vi * 3];
-      positions[i * 3 + 1] = pi[vi * 3 + 1];
-      positions[i * 3 + 2] = pi[vi * 3 + 2];
-      if (ni) {
-        normals[i * 3] = ni[vi * 3];
-        normals[i * 3 + 1] = ni[vi * 3 + 1];
-        normals[i * 3 + 2] = ni[vi * 3 + 2];
-      }
-    }
-  } else {
-    positions = Array.from(posAttr.array);
-    normals = mesh.attributes.normal ? Array.from(mesh.attributes.normal.array) : null;
-  }
-  let minX = Infinity, minY = Infinity, minZ = Infinity;
-  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-  for (let i = 0; i < positions.length; i += 3) {
-    minX = Math.min(minX, positions[i]);
-    maxX = Math.max(maxX, positions[i]);
-    minY = Math.min(minY, positions[i + 1]);
-    maxY = Math.max(maxY, positions[i + 1]);
-    minZ = Math.min(minZ, positions[i + 2]);
-    maxZ = Math.max(maxZ, positions[i + 2]);
-  }
-  const cx = (minX + maxX) / 2;
-  const cy = (minY + maxY) / 2;
-  const cz = (minZ + maxZ) / 2;
-  for (let i = 0; i < positions.length; i += 3) {
-    positions[i] -= cx;
-    positions[i + 1] -= cy;
-    positions[i + 2] -= cz;
-  }
-  return makePart('imported', {
-    name: mesh.name || fallbackName,
-    params: { positions, normals: normals || [] },
-    position: [cx, cy, cz],
-  });
+function NumInput({ value, onChange, step = 0.1 }) {
+  const safe = Number.isFinite(Number(value)) ? Number(value) : 0;
+  return <input type="number" step={step} value={Number(safe.toFixed(5))}
+    onChange={(e) => { const n = Number(e.target.value); if (Number.isFinite(n)) onChange(n); }} />;
 }
-
-function NumInput({ value, onChange, step = 1 }) {
-  return (
-    <input
-      type="number"
-      step={step}
-      value={Number.isFinite(value) ? Number(value.toFixed(4)) : 0}
-      onChange={(e) => {
-        const v = parseFloat(e.target.value);
-        if (Number.isFinite(v)) onChange(v);
-      }}
-    />
-  );
+function ToolButton({ title, onClick, disabled, children, active, danger }) {
+  return <button className={`tool-button${active ? ' active' : ''}${danger ? ' danger' : ''}`}
+    title={title} disabled={disabled} onClick={onClick}>{children}</button>;
 }
-
-/** Wrap leaves in an assembly root group so they move as one unit. */
-function wrapInAssembly(name, leaves, centerRoot) {
-  let rootPos = [0, 0, 0];
-  if (centerRoot && leaves.length > 0) {
-    let minX = Infinity, minY = Infinity, minZ = Infinity;
-    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-    for (const l of leaves) {
-      minX = Math.min(minX, l.position[0]);
-      maxX = Math.max(maxX, l.position[0]);
-      minY = Math.min(minY, l.position[1]);
-      maxY = Math.max(maxY, l.position[1]);
-      minZ = Math.min(minZ, l.position[2]);
-      maxZ = Math.max(maxZ, l.position[2]);
-    }
-    rootPos = [(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2];
-  }
-  const root = makeGroup('assembly', name, { position: rootPos });
-  for (const l of leaves) {
-    l.parentId = root.id;
-    if (centerRoot) {
-      l.position = [l.position[0] - rootPos[0], l.position[1] - rootPos[1], l.position[2] - rootPos[2]];
-    }
-  }
-  return [root, ...leaves];
+function Section({ title, icon, children, className = '' }) {
+  return <section className={`panel-section ${className}`}><div className="panel-heading">{icon}{title}</div>{children}</section>;
 }
-
+function SearchResult({ kind, onClick }) {
+  const [label, , keywords] = SHAPES[kind] || PRESETS[kind] || [LABELS[kind], {}, ''];
+  return <button className="catalog-item" onClick={onClick}><Icon kind={kind} /><span>{label}</span><small>{keywords}</small></button>;
+}
 export default function App() {
-  const [parts, setParts] = useState([]);
-  const [selectedIds, setSelectedIds] = useState([]);
-  const [expanded, setExpanded] = useState(() => new Set());
+  const [history, dispatch] = useReducer(historyReducer, undefined, () => startHistory(newDocument()));
+  const { doc } = history;
+  const { parts, selected, expanded, includeTouch } = doc;
   const [mode, setMode] = useState('translate');
+  const [wireframe, setWireframe] = useState(false);
+  const [pendingKind, setPendingKind] = useState(null);
+  const [search, setSearch] = useState('');
+  const [palette, setPalette] = useState(false);
+  const [menu, setMenu] = useState(null);
   const [checkResult, setCheckResult] = useState(null);
-  const [status, setStatus] = useState(
-    '中键旋转 · Shift+中键平移 · 左键点选/拖框选 · 右键列表零件可拆分 · 自动检查干涉',
-  );
-  const [importing, setImporting] = useState(false);
+  const [status, setStatus] = useState('Shift+A 添加零件 · 中键旋转 · Shift+中键平移 · 左键拖框选');
   const [fitToken, setFitToken] = useState(0);
-  const [menu, setMenu] = useState(null); // {x,y,id}
-  const jsonInputRef = useRef(null);
-  const modelInputRef = useRef(null);
-
+  const [importing, setImporting] = useState(false);
+  const inputRef = useRef(null);
+  const projectRef = useRef(null);
   const byId = useMemo(() => new Map(parts.map((p) => [p.id, p])), [parts]);
-  const selectedNode = selectedIds.length === 1 ? byId.get(selectedIds[0]) || null : null;
+  const selectedNode = selected.length === 1 ? byId.get(selected[0]) : null;
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
 
-  // close context menu on outside click
+  const edit = (patch, group) => dispatch({ type: 'edit', patch, group });
+  const view = (patch) => dispatch({ type: 'view', patch });
+  const setParts = (next, group) => edit((d) => ({ parts: typeof next === 'function' ? next(d.parts) : next }), group);
+  const select = (ids) => view({ selected: ids });
+  const updatePart = (id, patch, group) => setParts((prev) => prev.map((p) => p.id === id ? { ...p, ...patch } : p), group);
+  const setExpanded = (next) => view({ expanded: typeof next === 'function' ? next(expanded) : next });
+
   useEffect(() => {
-    if (!menu) return;
-    const close = () => setMenu(null);
-    window.addEventListener('pointerdown', close);
-    window.addEventListener('blur', close);
-    return () => {
-      window.removeEventListener('pointerdown', close);
-      window.removeEventListener('blur', close);
+    const timer = setTimeout(() => {
+      try { setCheckResult(parts.length ? runInterferenceCheck(parts, { includeTouch }) : null); }
+      catch (err) { console.error(err); setStatus('检测失败：' + err.message); }
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [parts, includeTouch]);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.key === 'Escape') { setPalette(false); setMenu(null); setPendingKind(null); return; }
+      if (e.shiftKey && e.key.toLowerCase() === 'a') { e.preventDefault(); setPalette(true); setSearch(''); setPendingKind(null); return; }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault(); dispatch({ type: e.shiftKey ? 'redo' : 'undo' });
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault(); dispatch({ type: 'redo' });
+      } else if (e.key.toLowerCase() === 'f') setFitToken((x) => x + 1);
     };
-  }, [menu]);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
-  // ---- auto interference check (debounced)
-  useEffect(() => {
-    if (parts.length === 0) {
-      setCheckResult(null);
-      return;
-    }
-    const t = setTimeout(() => {
-      try {
-        setCheckResult(runInterferenceCheck(parts));
-      } catch (err) {
-        console.error(err);
-      }
-    }, 180);
-    return () => clearTimeout(t);
-  }, [parts]);
-
-  const fitView = () => setFitToken((t) => t + 1);
-
-  const updateParts = (fn) => setParts((prev) => fn(prev));
-
-  const addPart = (kind) => {
-    const p = makePart(kind);
-    const offset = ((parts.length % 5) - 2) * 15;
-    if (kind === 'clearance') {
-      p.position = [offset, p.params.h / 2, 0];
-    } else {
-      p.position = [p.position[0] + offset, p.position[1], p.position[2]];
-    }
-    updateParts((prev) => [...prev, p]);
-    setSelectedIds([p.id]);
-    setStatus(`已添加：${p.name}`);
+  const addPart = (kind, placement = {}) => {
+    const target = selectedNode && !isGroup(selectedNode) ? selectedNode : null;
+    const part = placePart(kind, parts, { target, ...placement });
+    setParts((prev) => [...prev, part]);
+    select([part.id]);
+    setStatus(`已添加 ${part.name} · 可在属性中细分、倒角或改尺寸`);
+    setPalette(false);
   };
-
-  const updatePart = (id, patch) => {
-    updateParts((prev) => prev.map((p) => (p.id === id ? { ...p, ...patch } : p)));
+  const duplicate = (id) => {
+    const source = byId.get(id);
+    if (!source || isGroup(source)) return;
+    const copy = clonePart(source);
+    copy.name = source.name + ' 副本';
+    setParts((prev) => [...prev, copy]);
+    select([copy.id]);
+    setStatus('已复制：' + copy.name);
   };
-
-  const handleTransform = (id, t) => {
-    updateParts((prev) => prev.map((p) => (p.id === id ? { ...p, ...t } : p)));
-  };
-
-  const handleMultiTransform = (updates) => {
-    const map = new Map(updates.map((u) => [u.id, u]));
-    updateParts((prev) =>
-      prev.map((p) => (map.has(p.id) ? { ...p, ...map.get(p.id) } : p)),
-    );
-  };
-
   const deleteNode = (id) => {
     const ids = descendantIds(parts, id);
-    updateParts((prev) => prev.filter((p) => !ids.has(p.id)));
-    setSelectedIds((prev) => prev.filter((x) => !ids.has(x)));
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      for (const x of ids) next.delete(x);
-      return next;
-    });
-    setStatus('已删除');
+    setParts((prev) => prev.filter((p) => !ids.has(p.id)));
+    select(selected.filter((x) => !ids.has(x)));
+    setExpanded((old) => { const n = new Set(old); ids.forEach((x) => n.delete(x)); return n; });
+    setMenu(null); setStatus('已删除所选零件');
   };
-
-  const duplicateNode = (id) => {
-    const src = byId.get(id);
-    if (!src || isGroup(src)) return;
-    const c = clonePart(src);
-    c.parentId = src.parentId;
-    updateParts((prev) => [...prev, c]);
-    setSelectedIds([c.id]);
-    setStatus(`已复制：${c.name}`);
+  const toggleVisible = (id) => updatePart(id, { visible: !(byId.get(id)?.visible !== false) });
+  const loadExample = () => {
+    const { parts: example } = usbExample();
+    edit({ parts: example, selected: [], expanded: new Set(), title: 'USB-C 装配检查示例' });
+    setFitToken((x) => x + 1);
+    setStatus('已载入 USB-C 装配示例 · 挡块覆盖插头空间');
   };
-
-  const loadDemo = () => {
-    const demo = demoParts();
-    setParts(demo);
-    setSelectedIds([]);
-    setCheckResult(null);
-    setExpanded(new Set());
-    setStatus('已载入示例（mm）：自动检查，挡块会挡住充电口插头空间。');
-    fitView();
-  };
-
   const clearAll = () => {
-    if (parts.length > 0 && !window.confirm('确定清空所有零件吗？')) return;
-    setParts([]);
-    setSelectedIds([]);
-    setExpanded(new Set());
-    setCheckResult(null);
-    setMenu(null);
-    setStatus('已清空。');
-  };
-
-  // ---------- split / merge
-  const doSplit = (id) => {
-    setParts((prev) => splitAssembly(prev, id));
-    setExpanded((prev) => new Set(prev).add(id));
-    setSelectedIds([id]);
-    setMenu(null);
-    setStatus('已拆分为分类，可展开查看元件');
-  };
-
-  const doMerge = (id) => {
-    setParts((prev) => mergeAssembly(prev, id));
-    setSelectedIds([id]);
-    setMenu(null);
-    setStatus('已合并回整体');
-  };
-
-  // ---------- save / load project JSON
-  const saveProject = () => {
-    const data = JSON.stringify({ version: 3, unit: 'mm', parts }, null, 2);
-    const blob = new Blob([data], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = '装配工程.json';
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const handleLoadProject = async (e) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      const text = await file.text();
-      const data = JSON.parse(text);
-      if (!Array.isArray(data.parts)) throw new Error('文件格式不对');
-      setParts(data.parts);
-      setSelectedIds([]);
-      setCheckResult(null);
-      setExpanded(new Set());
-      setStatus(`已载入工程：${file.name}`);
-      fitView();
-    } catch (err) {
-      setStatus('载入失败：' + (err?.message || String(err)));
+    if (!parts.length || window.confirm('清空当前工程？')) {
+      edit({ parts: [], selected: [], expanded: new Set(), title: '未命名工程' });
+      setStatus('已清空工程');
     }
   };
-
-  // ---------- import model / epro2
-  const handleImportModel = async (e) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const save = () => {
+    const blob = new Blob([serializeProject(doc)], { type: 'application/json' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+    a.download = (doc.title || '装配工程') + '.json'; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000); setStatus('工程已保存为 JSON');
+  };
+  const loadFile = async (e) => {
+    const file = e.target.files?.[0]; e.target.value = ''; if (!file) return;
+    try {
+      const parsed = parseProject(await file.text(), file.name.replace(/\.json$/i, ''));
+      edit(parsed); setStatus(`已载入 ${file.name} · 可用 Ctrl+Z 回退`); setFitToken((x) => x + 1);
+    } catch (err) { setStatus('载入失败：' + err.message); }
+  };
+  const importFile = async (e) => {
+    const file = e.target.files?.[0]; e.target.value = ''; if (!file) return;
     setImporting(true);
-    const ext = (file.name.split('.').pop() || '').toLowerCase();
-    const url = URL.createObjectURL(file);
     try {
-      let leaves = [];
-      let rootName = file.name.replace(/\.[^.]+$/, '');
-      let infoMsg = '';
-      let centerRoot = true;
-
-      if (ext === 'epro2') {
-        const buffer = await file.arrayBuffer();
-        const { parts: pcbParts, info } = importEpro2(buffer);
-        leaves = pcbParts;
-        rootName = `PCB ${info.boardWidth.toFixed(1)}×${info.boardHeight.toFixed(1)}mm · ${info.componentCount}件`;
-        centerRoot = false; // already centered at board origin
-        infoMsg = `已导入 PCB：板 ${info.boardWidth.toFixed(1)}×${info.boardHeight.toFixed(1)} mm，元件 ${info.componentCount} 个（跳过测试点 ${info.skippedTestPoints}）`;
-      } else if (ext === 'step' || ext === 'stp') {
-        const occt = await getOcct();
-        const buffer = new Uint8Array(await file.arrayBuffer());
-        const result = occt.ReadStepFile(buffer, null);
-        if (!result.success || !result.meshes?.length) throw new Error('STEP 解析失败（无网格）');
-        for (const mesh of result.meshes) {
-          const part = makeImportedPartFromMesh(mesh, file.name);
-          if (part) leaves.push(part);
-        }
-        if (leaves.length === 0) throw new Error('STEP 里没有可用网格');
-        infoMsg = `已导入 STEP：${leaves.length} 个网格（整体选中，右键可拆分）`;
-      } else if (ext === 'stl') {
-        const geom = await new STLLoader().loadAsync(url);
-        const g = geom.index ? geom.toNonIndexed() : geom;
-        g.computeBoundingBox();
-        const c = g.boundingBox.getCenter(new THREE.Vector3());
-        g.translate(-c.x, -c.y, -c.z);
-        if (!g.attributes.normal) g.computeVertexNormals();
-        leaves.push(
-          makePart('imported', {
-            name: file.name.replace(/\.stl$/i, ''),
-            params: {
-              positions: Array.from(g.attributes.position.array),
-              normals: Array.from(g.attributes.normal.array),
-            },
-            position: [c.x, c.y, c.z],
-          }),
-        );
-        g.dispose();
-        infoMsg = `已导入 STL：${file.name}`;
-      } else {
-        const gltf = await new GLTFLoader().loadAsync(url);
-        gltf.scene.updateMatrixWorld(true);
-        let idx = 0;
-        gltf.scene.traverse((obj) => {
-          if (!obj.isMesh || !obj.geometry?.attributes?.position) return;
-          let g = obj.geometry.clone();
-          if (g.index) g = g.toNonIndexed();
-          g.applyMatrix4(obj.matrixWorld);
-          if (!g.attributes.normal) g.computeVertexNormals();
-          g.computeBoundingBox();
-          const c = g.boundingBox.getCenter(new THREE.Vector3());
-          g.translate(-c.x, -c.y, -c.z);
-          idx += 1;
-          leaves.push(
-            makePart('imported', {
-              name: (obj.name || file.name.replace(/\.(glb|gltf)$/i, '')) + (idx > 1 ? ' ' + idx : ''),
-              params: {
-                positions: Array.from(g.attributes.position.array),
-                normals: Array.from(g.attributes.normal.array),
-              },
-              position: [c.x, c.y, c.z],
-            }),
-          );
-          g.dispose();
-        });
-        if (leaves.length === 0) throw new Error('模型里没有可用的网格');
-        infoMsg = `已导入模型：${leaves.length} 个网格`;
-      }
-
-      const assembled = wrapInAssembly(rootName, leaves, centerRoot);
-      const root = assembled[0];
-      updateParts((prev) => [...prev, ...assembled]);
-      setSelectedIds([root.id]);
-      setExpanded(new Set());
-      setStatus(infoMsg + ' · 右键左侧零件可拆分');
-      fitView();
-    } catch (err) {
-      console.error(err);
-      setStatus('导入失败：' + (err?.message || String(err)));
-    } finally {
-      URL.revokeObjectURL(url);
-      setImporting(false);
-    }
+      const { assembled, infoMsg } = await importModel(file);
+      setParts((prev) => [...prev, ...assembled]); select([assembled[0].id]);
+      setStatus(infoMsg + ' · 可右键装配体拆分分类'); setFitToken((x) => x + 1);
+    } catch (err) { console.error(err); setStatus('导入失败：' + err.message); }
+    finally { setImporting(false); }
   };
-
-  const nameOf = (id) => byId.get(id)?.name || id;
-  const collidingIds = checkResult?.collidingIds || EMPTY_ARR;
-  const collidingSet = useMemo(() => new Set(collidingIds), [collidingIds]);
-  const collidingTree = useMemo(() => {
-    const set = new Set();
-    for (const id of collidingIds) {
-      let cur = byId.get(id);
-      while (cur) {
-        set.add(cur.id);
-        cur = cur.parentId ? byId.get(cur.parentId) : null;
-      }
-    }
-    return set;
-  }, [collidingIds, byId]);
-
-  const toggleExpanded = (id) => {
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  const split = (id) => { setParts((prev) => splitAssembly(prev, id)); setExpanded(new Set([...expanded, id])); select([id]); setMenu(null); };
+  const merge = (id) => { setParts((prev) => mergeAssembly(prev, id)); select([id]); setMenu(null); };
+  const doArray = () => {
+    if (!selected.length) return;
+    const result = arrayCopies(parts, selected, 2, [20, 0, 0]);
+    edit({ parts: result.parts, selected: result.selected });
+    setStatus('已沿 X 轴阵列复制 2 份');
   };
-
-  const leafCountOf = (id) => {
-    let n = 0;
-    for (const p of parts) {
-      if (isGroup(p)) continue;
-      let cur = p;
-      let inside = false;
-      while (cur) {
-        if (cur.id === id) {
-          inside = true;
-          break;
-        }
-        cur = cur.parentId ? byId.get(cur.parentId) : null;
-      }
-      if (inside) n++;
-    }
-    return n;
-  };
-
-  const renderNode = (node, depth) => {
-    const children = parts.filter((p) => p.parentId === node.id);
-    const canExpand = node.kind === 'category' || (node.kind === 'assembly' && node.split);
-    const isOpen = expanded.has(node.id);
-    const selected = selectedIds.includes(node.id);
-    const collidingNode = collidingTree.has(node.id);
-    let sub = KIND_LABEL[node.kind] || node.kind;
-    if (node.kind === 'assembly') {
-      sub = node.split ? `已拆分 · ${leafCountOf(node.id)} 件` : `整体 · ${leafCountOf(node.id)} 件`;
-    } else if (node.kind === 'category') {
-      sub = `${children.length} 件`;
-    }
-    return (
-      <div key={node.id}>
-        <div
-          className={
-            'part-item' +
-            (selected ? ' active' : '') +
-            (collidingNode ? ' colliding' : '') +
-            (node.kind === 'clearance' ? ' clearance' : '') +
-            (isGroup(node) ? ' group-item' : '')
-          }
-          style={{ paddingLeft: 8 + depth * 14 }}
-          onClick={(e) => {
-            if (e.shiftKey) {
-              setSelectedIds((prev) =>
-                prev.includes(node.id) ? prev.filter((x) => x !== node.id) : [...prev, node.id],
-              );
-            } else {
-              setSelectedIds([node.id]);
-            }
-          }}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            setMenu({ x: e.clientX, y: e.clientY, id: node.id });
-          }}
-          title={node.name}
-        >
-          {canExpand ? (
-            <button
-              className="caret"
-              onClick={(e) => {
-                e.stopPropagation();
-                toggleExpanded(node.id);
-              }}
-            >
-              {isOpen ? '▾' : '▸'}
-            </button>
-          ) : (
-            <span className="caret-space" />
-          )}
-          <div className="pi-main">
-            <div className="pi-name">{node.name}</div>
-            <div className="pi-kind">{sub}</div>
-          </div>
-          <button
-            className="pi-del"
-            title="删除"
-            onClick={(e) => {
-              e.stopPropagation();
-              deleteNode(node.id);
-            }}
-          >
-            ×
-          </button>
-        </div>
-        {canExpand && isOpen && children.map((c) => renderNode(c, depth + 1))}
-      </div>
-    );
+  const applyModifier = (kind) => {
+    if (!selectedNode || isGroup(selectedNode)) return;
+    const next = applyMesh(selectedNode);
+    updatePart(selectedNode.id, next);
+    setStatus('已应用当前网格修改，参数变为导入网格');
   };
 
   const roots = parts.filter((p) => !p.parentId);
+  const collisions = checkResult?.collidingIds || EMPTY;
+  const collisionSet = useMemo(() => new Set(collisions), [collisions]);
+  const collisionTree = useMemo(() => {
+    const out = new Set();
+    for (const id of collisions) for (let p = byId.get(id); p; p = byId.get(p.parentId)) out.add(p.id);
+    return out;
+  }, [collisions, byId]);
 
-  return (
-    <div className="app">
-      <header className="topbar">
-        <div className="brand">
-          装配干涉检查器
-          <span className="sub">mm · 中键旋转 / Shift+中键平移 / 左键框选 · 自动干涉检查</span>
-        </div>
-        <div className="toolbar">
-          <div className="seg">
-            {[
-              ['translate', '移动'],
-              ['rotate', '旋转'],
-              ['scale', '缩放'],
-            ].map(([m, label]) => (
-              <button key={m} className={mode === m ? 'on' : ''} onClick={() => setMode(m)}>
-                {label}
-              </button>
-            ))}
-          </div>
-          <button onClick={fitView}>适应视图</button>
-          <button onClick={loadDemo}>示例</button>
-          <button onClick={saveProject}>保存工程</button>
-          <button onClick={() => jsonInputRef.current?.click()}>载入工程</button>
-          <button className="danger" onClick={clearAll}>清空</button>
-          <input ref={jsonInputRef} type="file" accept=".json" style={{ display: 'none' }} onChange={handleLoadProject} />
-        </div>
-      </header>
-
-      <div className="main">
-        <aside className="left">
-          <div className="section-title">添加零件</div>
-          <div className="add-grid">
-            <button onClick={() => addPart('box')}>盒子</button>
-            <button onClick={() => addPart('cylinder')}>圆柱</button>
-            <button onClick={() => addPart('sphere')}>球体</button>
-            <button onClick={() => addPart('cone')}>圆锥</button>
-            <button className="wide clearance" onClick={() => addPart('clearance')}>
-              + 插头空间（间隙）
-            </button>
-          </div>
-
-          <div className="section-title">导入模型</div>
-          <button className="wide" disabled={importing} onClick={() => modelInputRef.current?.click()}>
-            {importing ? '导入中…' : '导入 EDA / STEP / STL / GLB'}
-          </button>
-          <div className="hint" style={{ marginTop: 4 }}>
-            嘉立创EDA .epro2 · STEP .step/.stp · STL · GLB/GLTF
-          </div>
-          <input
-            ref={modelInputRef}
-            type="file"
-            accept=".epro2,.step,.stp,.stl,.glb,.gltf"
-            style={{ display: 'none' }}
-            onChange={handleImportModel}
-          />
-
-          <div className="section-title">零件列表（{roots.length}）</div>
-          <div className="part-list">
-            {roots.length === 0 && <div className="empty">还没有零件</div>}
-            {roots.map((p) => renderNode(p, 0))}
-          </div>
-        </aside>
-
-        <Viewport
-          parts={parts}
-          selectedIds={selectedIds}
-          onSelectionChange={setSelectedIds}
-          transformMode={mode}
-          onTransform={handleTransform}
-          onMultiTransform={handleMultiTransform}
-          collidingIds={collidingIds}
-          fitToken={fitToken}
-        />
-
-        <aside className="right">
-          <div className="section-title">属性</div>
-          {selectedIds.length === 0 && (
-            <div className="empty">左键点选 / 拖框选零件；右键左侧列表可拆分整体</div>
-          )}
-          {selectedIds.length > 1 && (
-            <div className="prop">
-              <div className="hint">已选 {selectedIds.length} 个零件</div>
-              <div className="hint" style={{ marginTop: 6 }}>
-                拖中间手柄可一起移动/旋转/缩放；Shift+左键可增减选择。
-              </div>
-              <div className="btn-row">
-                <button
-                  className="danger"
-                  onClick={() => {
-                    const ids = new Set();
-                    for (const id of selectedIds) {
-                      for (const x of descendantIds(parts, id)) ids.add(x);
-                      ids.add(id);
-                    }
-                    updateParts((prev) => prev.filter((p) => !ids.has(p.id)));
-                    setSelectedIds([]);
-                  }}
-                >
-                  删除所选
-                </button>
-              </div>
-            </div>
-          )}
-          {selectedNode && (
-            <div className="prop">
-              <label>名称</label>
-              <input
-                type="text"
-                value={selectedNode.name}
-                onChange={(e) => updatePart(selectedNode.id, { name: e.target.value })}
-              />
-              <div className="hint">
-                类型：
-                {selectedNode.kind === 'assembly'
-                  ? selectedNode.split
-                    ? '整体（已拆分）'
-                    : '整体（右键左侧可拆分为分类）'
-                  : selectedNode.kind === 'category'
-                    ? '分类组'
-                    : KIND_LABEL[selectedNode.kind] || selectedNode.kind}
-              </div>
-
-              {!isGroup(selectedNode) && PARAM_FIELDS[selectedNode.kind] && (
-                <>
-                  <div className="sub-title">几何尺寸（mm）</div>
-                  {PARAM_FIELDS[selectedNode.kind].map(([k, label]) => (
-                    <div className="row" key={k}>
-                      <label>{label}</label>
-                      <NumInput
-                        value={selectedNode.params[k]}
-                        step={0.1}
-                        onChange={(v) =>
-                          updatePart(selectedNode.id, {
-                            params: { ...selectedNode.params, [k]: v },
-                          })
-                        }
-                      />
-                    </div>
-                  ))}
-                </>
-              )}
-
-              <div className="sub-title">位置（mm）</div>
-              {['X', 'Y', 'Z'].map((axis, i) => (
-                <div className="row" key={'pos' + axis}>
-                  <label>{axis}</label>
-                  <NumInput
-                    value={selectedNode.position[i]}
-                    step={0.1}
-                    onChange={(v) => {
-                      const pos = [...selectedNode.position];
-                      pos[i] = v;
-                      updatePart(selectedNode.id, { position: pos });
-                    }}
-                  />
-                </div>
-              ))}
-
-              <div className="sub-title">旋转（度）</div>
-              {['X', 'Y', 'Z'].map((axis, i) => (
-                <div className="row" key={'rot' + axis}>
-                  <label>{axis}</label>
-                  <NumInput
-                    value={(selectedNode.rotation[i] * 180) / Math.PI}
-                    step={5}
-                    onChange={(v) => {
-                      const rot = [...selectedNode.rotation];
-                      rot[i] = (v * Math.PI) / 180;
-                      updatePart(selectedNode.id, { rotation: rot });
-                    }}
-                  />
-                </div>
-              ))}
-
-              <div className="sub-title">缩放</div>
-              {['X', 'Y', 'Z'].map((axis, i) => (
-                <div className="row" key={'scl' + axis}>
-                  <label>{axis}</label>
-                  <NumInput
-                    value={selectedNode.scale[i]}
-                    step={0.05}
-                    onChange={(v) => {
-                      if (v === 0) return;
-                      const scl = [...selectedNode.scale];
-                      scl[i] = v;
-                      updatePart(selectedNode.id, { scale: scl });
-                    }}
-                  />
-                </div>
-              ))}
-
-              <div className="btn-row">
-                {!isGroup(selectedNode) && (
-                  <button onClick={() => duplicateNode(selectedNode.id)}>复制</button>
-                )}
-                <button className="danger" onClick={() => deleteNode(selectedNode.id)}>删除</button>
-              </div>
-              {selectedNode.kind === 'clearance' && (
-                <div className="note">这是插头/操作空间，参与遮挡检查，本身不算实体碰撞。</div>
-              )}
-              {selectedNode.kind === 'component' && (
-                <div className="note">
-                  {selectedNode.params.footprint || ''}：按封装自动生成的长方体碰撞体（mm）。
-                </div>
-              )}
-            </div>
-          )}
-
-          <div className="section-title">干涉结果（自动）</div>
-          <div className="result">
-            {parts.length === 0 && <div className="empty">还没有零件</div>}
-            {parts.length > 0 && !checkResult && <div className="empty">检查中…</div>}
-            {checkResult &&
-              checkResult.solidPairs.length === 0 &&
-              checkResult.clearanceHits.length === 0 && (
-                <div className="ok">✓ 没有发现干涉</div>
-              )}
-            {checkResult?.solidPairs.map(([a, b]) => (
-              <div className="bad" key={a + b}>
-                「{nameOf(a)}」和「{nameOf(b)}」互相干涉
-              </div>
-            ))}
-            {checkResult?.clearanceHits.map((h, i) => (
-              <div className="bad" key={h.clearanceId + h.partId + i}>
-                「{nameOf(h.partId)}」挡住了「{nameOf(h.clearanceId)}」
-              </div>
-            ))}
-          </div>
-        </aside>
+  const childrenOf = (id) => parts.filter((p) => p.parentId === id);
+  const renderNode = (node, depth = 0) => {
+    const children = childrenOf(node.id);
+    const canExpand = isGroup(node) && children.length > 0;
+    const open = expanded.has(node.id);
+    const bad = collisionTree.has(node.id);
+    return <div key={node.id}>
+      <div className={`tree-row${selectedSet.has(node.id) ? ' selected' : ''}${bad ? ' colliding' : ''}`}
+        style={{ paddingLeft: 8 + depth * 14 }} onClick={(e) => {
+          if (e.shiftKey) select(selected.includes(node.id) ? selected.filter((x) => x !== node.id) : [...selected, node.id]);
+          else select([node.id]);
+        }} onContextMenu={(e) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, id: node.id }); }}>
+        <button className="tree-caret" onClick={(e) => { e.stopPropagation(); if (canExpand) setExpanded((old) => { const n = new Set(old); n.has(node.id) ? n.delete(node.id) : n.add(node.id); return n; }); }}>{canExpand ? (open ? '▾' : '▸') : '·'}</button>
+        <span className="tree-icon"><Icon kind={node.kind} size={14} /></span>
+        <span className="tree-label"><strong>{node.name}</strong><small>{KIND_LABEL[node.kind] || node.kind}{isGroup(node) ? ` · ${children.length} 项` : ''}</small></span>
+        <button className="eye" title={node.visible === false ? '显示' : '隐藏'} onClick={(e) => { e.stopPropagation(); toggleVisible(node.id); }}>{node.visible === false ? <EyeOff size={14} /> : <Eye size={14} />}</button>
       </div>
+      {canExpand && open && children.map((child) => renderNode(child, depth + 1))}
+    </div>;
+  };
 
-      <footer className="statusbar">{status}</footer>
+  const catalogSearch = search.trim().toLowerCase();
+  const catalogKinds = Object.keys({ ...SHAPES, ...PRESETS }).filter((kind) => {
+    if (!catalogSearch) return true;
+    const entry = SHAPES[kind] || PRESETS[kind];
+    return [kind, ...entry].join(' ').toLowerCase().includes(catalogSearch);
+  });
+  const filteredFamilies = FAMILIES.map(([name, kinds]) => [name, kinds.filter((k) => catalogKinds.includes(k))]).filter(([, kinds]) => kinds.length);
 
-      {menu && (
-        <div
-          className="ctx-menu"
-          style={{ left: menu.x, top: menu.y }}
-          onPointerDown={(e) => e.stopPropagation()}
-        >
-          {(() => {
-            const node = byId.get(menu.id);
-            if (!node) return null;
-            const items = [];
-            if (node.kind === 'assembly' && !node.split) {
-              items.push(
-                <button key="split" onClick={() => doSplit(node.id)}>
-                  拆分为分类（电阻 / 电容 / 芯片…）
-                </button>,
-              );
-            }
-            if (node.kind === 'assembly' && node.split) {
-              items.push(
-                <button key="merge" onClick={() => doMerge(node.id)}>
-                  合并回整体
-                </button>,
-              );
-            }
-            if (node.kind === 'category') {
-              items.push(
-                <button
-                  key="merge2"
-                  onClick={() => {
-                    const rootId = byId.get(node.parentId)?.id;
-                    if (rootId) doMerge(rootId);
-                  }}
-                >
-                  合并回整体
-                </button>,
-              );
-            }
-            if (items.length === 0) {
-              items.push(
-                <div key="none" className="ctx-none">
-                  单个零件（无可拆分项）
-                </div>,
-              );
-            }
-            return items;
-          })()}
+  return <div className="app" onPointerDown={(e) => { if (menu && !e.target.closest('.context-menu')) setMenu(null); }}>
+    <header className="topbar">
+      <div className="brand"><Sparkles size={18} /> 装配干涉检查器 <span>毫米 · 碰撞体积 · 装配空间</span></div>
+      <div className="toolbar">
+        <div className="mode-group">
+          {[['translate', '移动', Move3D], ['rotate', '旋转', Rotate3D], ['scale', '缩放', SlidersHorizontal]].map(([key, label, C]) =>
+            <ToolButton key={key} active={mode === key} title={label} onClick={() => setMode(key)}><C size={14} />{label}</ToolButton>)}
         </div>
-      )}
+        <ToolButton title="撤销 Ctrl+Z" disabled={!history.past.length} onClick={() => dispatch({ type: 'undo' })}><Undo2 size={15} /></ToolButton>
+        <ToolButton title="重做 Ctrl+Y" disabled={!history.future.length} onClick={() => dispatch({ type: 'redo' })}><Redo2 size={15} /></ToolButton>
+        <ToolButton title="适应视图 F" onClick={() => setFitToken((x) => x + 1)}><Maximize2 size={15} /></ToolButton>
+        <ToolButton title="线框预览" active={wireframe} onClick={() => setWireframe((x) => !x)}><Grid3X3 size={15} /></ToolButton>
+        <ToolButton title="新建工程" onClick={() => { edit({ parts: [], selected: [], expanded: new Set(), title: '未命名工程' }); setStatus('已新建工程'); }}><Minus size={15} /></ToolButton>
+        <ToolButton title="载入 USB-C 示例" onClick={loadExample}>示例</ToolButton>
+        <ToolButton title="保存工程" onClick={save}><Download size={15} /></ToolButton>
+        <ToolButton title="载入工程" onClick={() => projectRef.current?.click()}><Upload size={15} /></ToolButton>
+        <ToolButton title="清空工程" danger onClick={clearAll}><Trash2 size={15} /></ToolButton>
+        <input ref={projectRef} hidden type="file" accept=".json" onChange={loadFile} />
+      </div>
+    </header>
+    <div className="workspace">
+      <aside className="left-panel">
+        <Section title="快捷放置" icon={<PackagePlus size={15} />}>
+          <button className="shortcut-search" onClick={() => setPalette(true)}><Search size={14} /> 搜索零件… <kbd>Shift A</kbd></button>
+          <div className="catalog-family-list">
+            {filteredFamilies.map(([family, kinds]) => <div key={family} className="catalog-family"><h4>{family}</h4><div className="catalog-grid">{kinds.map((kind) =>
+              <SearchResult key={kind} kind={kind} onClick={(e) => e.shiftKey ? (setPendingKind(kind), setPalette(false), setStatus('单击视口表面放置 ' + (LABELS[kind] || kind))) : addPart(kind)} />)}</div></div>)}
+          </div>
+        </Section>
+        <Section title="导入模型" icon={<Upload size={15} />}>
+          <button className="wide-action" disabled={importing} onClick={() => inputRef.current?.click()}>{importing ? '解析模型中…' : 'EDA / STEP / STL / GLB'}</button>
+          <p className="micro">导入后默认作为装配体。右键装配体可按分类拆分。</p>
+          <input ref={inputRef} hidden type="file" accept=".epro2,.step,.stp,.stl,.glb,.gltf" onChange={importFile} />
+        </Section>
+        <Section title={`零件层级 · ${roots.length}`} icon={<Layers3 size={15} />}>
+          <div className="tree">{roots.length ? roots.map((root) => renderNode(root)) : <div className="empty">点击快捷放置开始</div>}</div>
+        </Section>
+      </aside>
+      <main className={`viewport-wrap${pendingKind ? ' placing' : ''}`}>
+        <Viewport parts={parts} selectedIds={selected} onSelectionChange={select} transformMode={mode}
+          onTransform={(id, t) => updatePart(id, t, 'transform')}
+          onMultiTransform={(updates) => setParts((prev) => prev.map((p) => updates.some((u) => u.id === p.id) ? { ...p, ...updates.find((u) => u.id === p.id) } : p), 'transform')}
+          collidingIds={collisions} fitToken={fitToken} wireframe={wireframe} placingKind={pendingKind} onPlace={(kind, point, normal) => {
+          const seed = makePart(kind);
+          const part = placePart(kind, parts, { pose: surfacePose(seed, point, normal) });
+          setParts((prev) => [...prev, part]); select([part.id]); setPendingKind(null);
+        }} />
+        <div className="viewport-hint"><span>中键旋转</span><span>Shift+中键平移</span><span>滚轮缩放</span><span>F 适应</span></div>
+      </main>
+      <aside className="right-panel">
+        <Section title="属性" icon={<Settings2 size={15} />}>
+          {!selectedNode && <div className="empty">{selected.length > 1 ? `已选 ${selected.length} 项，可用中间手柄变换` : '选中零件查看尺寸、细分和变换'}</div>}
+          {selectedNode && <PropertyPanel node={selectedNode} updatePart={updatePart} duplicate={duplicate} deleteNode={deleteNode} applyModifier={applyModifier} />}
+        </Section>
+        <Section title="检测选项" icon={<Wrench size={15} />}>
+          <label className="check-line"><input type="checkbox" checked={includeTouch} onChange={(e) => edit({ includeTouch: e.target.checked })} /> 贴面也算干涉</label>
+          <p className="micro">关闭时，两个零件仅接触表面不会标红。插头空间始终按实体内部检测。</p>
+        </Section>
+        <Section title="干涉结果" icon={<Wrench size={15} />}>
+          {!parts.length && <div className="empty">还没有零件</div>}
+          {parts.length && !checkResult && <div className="empty">检查中…</div>}
+          {checkResult && !checkResult.solidPairs.length && !checkResult.clearanceHits.length && <div className="result-ok">✓ 没有发现干涉</div>}
+          {checkResult?.solidPairs.map(([a, b]) => <div className="result-bad" key={a + b}>实体重叠<br /><b>{byId.get(a)?.name}</b> · {byId.get(b)?.name}</div>)}
+          {checkResult?.clearanceHits.map((h, i) => <div className="result-bad" key={h.clearanceId + h.partId + i}>插头空间被挡住<br /><b>{byId.get(h.partId)?.name}</b> → {byId.get(h.clearanceId)?.name}</div>)}
+        </Section>
+      </aside>
     </div>
-  );
+    <footer className="statusbar"><span>{status}</span><span>{parts.length} 个对象 · {checkResult?.checked || 0} 个实体参与检测 · {history.past.length} 步可撤销</span></footer>
+    {palette && <div className="palette-backdrop" onPointerDown={() => setPalette(false)}><div className="palette" onPointerDown={(e) => e.stopPropagation()}>
+      <div className="palette-head"><Search size={16} /><input autoFocus value={search} onChange={(e) => setSearch(e.target.value)} placeholder="搜索盒子、圆环、USB-C…" /><button onClick={() => setPalette(false)}><X size={16} /></button></div>
+      <div className="palette-results">{catalogKinds.map((kind) => <SearchResult key={kind} kind={kind} onClick={(e) => e.shiftKey ? (setPendingKind(kind), setPalette(false), setStatus('单击视口表面放置 ' + (LABELS[kind] || kind))) : addPart(kind)} />)}</div>
+    </div></div>}
+    {menu && <div className="context-menu" style={{ left: menu.x, top: menu.y }} onPointerDown={(e) => e.stopPropagation()}>
+      {byId.get(menu.id)?.kind === 'assembly' && !byId.get(menu.id).split && <button onClick={() => split(menu.id)}>拆分为分类</button>}
+      {byId.get(menu.id)?.kind === 'assembly' && byId.get(menu.id).split && <button onClick={() => merge(menu.id)}>合并回整体</button>}
+      {byId.get(menu.id)?.kind === 'category' && <button onClick={() => merge(byId.get(menu.id).parentId)}>合并回整体</button>}
+      {!isGroup(byId.get(menu.id)) && <><button onClick={() => duplicate(menu.id)}>复制零件</button><button onClick={() => deleteNode(menu.id)}>删除</button></>}
+      <button onClick={doArray}>阵列复制 2 份</button>
+    </div>}
+  </div>;
+}
+
+function PropertyPanel({ node, updatePart, duplicate, deleteNode, applyModifier }) {
+  const fields = fieldsFor(node);
+  const p = node.params || {};
+  const m = node.modifiers || {};
+  const canModify = !isGroup(node) && node.kind !== 'board' && node.kind !== 'component' && node.kind !== 'clearance' && node.kind !== 'imported';
+  const setParams = (key, value) => updatePart(node.id, { params: validParams(node.kind, { ...p, [key]: value }) });
+  return <div className="properties">
+    <input className="name-input" value={node.name} onChange={(e) => updatePart(node.id, { name: e.target.value })} />
+    <div className="type-line"><Icon kind={node.kind} /> {KIND_LABEL[node.kind] || node.kind}</div>
+    {fields.length > 0 && <><h4>几何尺寸 · mm</h4>{fields.map(({ key, label, integer }) => <div className="prop-row" key={key}><label>{label}</label><NumInput value={p[key]} step={integer ? 1 : 0.1} onChange={(v) => setParams(key, v)} /></div>)}</>}
+    {canModify && <><h4>网格修改</h4>
+      <div className="prop-row"><label>细分级别</label><select value={m.level || 0} onChange={(e) => updatePart(node.id, { modifiers: { ...m, level: Number(e.target.value) } })}>{[0,1,2,3,4].map((x) => <option key={x} value={x}>{x} · {x ? '四倍面数' : '原始'}</option>)}</select></div>
+      <label className="check-line"><input type="checkbox" checked={m.smooth === true} onChange={(e) => updatePart(node.id, { modifiers: { ...m, smooth: e.target.checked } })} /> 平滑曲面（Loop）</label>
+      <div className="prop-row"><label>倒角半径</label><NumInput value={m.bevel || 0} step={0.1} onChange={(v) => updatePart(node.id, { modifiers: { ...m, bevel: v } })} /></div>
+      <div className="prop-row"><label>倒角分段</label><NumInput value={m.segments || 3} step={1} onChange={(v) => updatePart(node.id, { modifiers: { ...m, segments: v } })} /></div>
+      <button className="wide-action" onClick={() => applyModifier(node.kind)}>应用为网格</button>
+    </>}
+    {node.kind === 'clearance' && <div className="tip">侧向余量和拔出行程会扩大检查空间。行程沿插头本地 Z 轴。</div>}
+    <h4>位置 · mm</h4>{['X','Y','Z'].map((axis, i) => <div className="prop-row" key={'p'+axis}><label>{axis}</label><NumInput value={node.position[i]} onChange={(v) => { const a = [...node.position]; a[i] = v; updatePart(node.id, { position: a }); }} /></div>)}
+    <h4>旋转 · 度</h4>{['X','Y','Z'].map((axis, i) => <div className="prop-row" key={'r'+axis}><label>{axis}</label><NumInput value={node.rotation[i] * 180 / Math.PI} step={5} onChange={(v) => { const a = [...node.rotation]; a[i] = v * Math.PI / 180; updatePart(node.id, { rotation: a }); }} /></div>)}
+    <h4>缩放</h4>{['X','Y','Z'].map((axis, i) => <div className="prop-row" key={'s'+axis}><label>{axis}</label><NumInput value={node.scale[i]} step={0.05} onChange={(v) => { const a = [...node.scale]; a[i] = v || 0.01; updatePart(node.id, { scale: a }); }} /></div>)}
+    <div className="action-row"><button onClick={() => duplicate(node.id)}><PackagePlus size={14} />复制</button><button className="danger" onClick={() => deleteNode(node.id)}><Trash2 size={14} />删除</button></div>
+  </div>;
 }
